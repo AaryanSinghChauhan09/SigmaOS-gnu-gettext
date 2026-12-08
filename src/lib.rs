@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-gnu-gettext — GNU MO (machine object) catalog parser.
 //!
 //! .mo layout: magic(0x950412de), revision, N, O-offset, T-offset,
