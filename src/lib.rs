@@ -1,240 +1,211 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-gnu-gettext: gnu gettext component model.
+//! SigmaOS-gnu-gettext — GNU MO (machine object) catalog parser.
 //!
-//! Real implementation: gettexts, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! .mo layout: magic(0x950412de), revision, N, O-offset, T-offset,
+//! S-offset, hash-size, hash-offset; then orig/msgid table,
+//! translation table, hashes. Strings are NUL-separated in the
+//! string tables.
 
-use std::collections::BTreeMap;
-use std::fmt;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Gettext {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+/// Parsed MO catalog.
+#[derive(Debug, Clone)]
+pub struct MoCatalog {
+    pub magic: u32,
+    pub revision: u32,
+    pub n_strings: u32,
+    pub orig_table_off: u32,
+    pub trans_table_off: u32,
+    pub hash_size: u32,
+    pub hash_off: u32,
+    /// decoded (msgid, msgstr) pairs — plural forms joined by \x04 split handled by caller
+    pub entries: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+fn ru32(b: &[u8], o: usize) -> Option<u32> {
+    b.get(o..o + 4)
+        .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
 }
 
-#[derive(Debug)]
-pub enum GnuGettextError {
-    EmptyGettextName,
-    DuplicateGettext(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+/// Decode a MO string (bytes until NUL).
+fn mo_string(b: &[u8], off: u32, len: u32) -> Option<String> {
+    let start = off as usize;
+    let end = start.checked_add(len as usize)?;
+    if end > b.len() {
+        return None;
+    }
+    let raw = &b[start..end];
+    // strip trailing NUL
+    let raw = if raw.last() == Some(&0) {
+        &raw[..raw.len() - 1]
+    } else {
+        raw
+    };
+    Some(String::from_utf8_lossy(raw).to_string())
 }
 
-impl fmt::Display for GnuGettextError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyGettextName => write!(f, "gettext name must not be empty"),
-            Self::DuplicateGettext(id) => write!(f, "duplicate gettext {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+/// Parse a .mo file image.
+pub fn parse(bytes: &[u8]) -> Result<MoCatalog, String> {
+    if bytes.len() < 28 {
+        return Err("file too small for MO header".into());
+    }
+    let magic = ru32(bytes, 0).ok_or("bad header")?;
+    // magic stored little-endian; also accept byte-swapped marker
+    if magic != 0x950412de {
+        // big-endian variant 0xde120495
+        if magic == 0xde120495 {
+            return Err("big-endian MO not supported".into());
         }
+        return Err(format!("bad magic {magic:#x}"));
     }
-}
+    let revision = ru32(bytes, 4).unwrap_or(0);
+    let n = ru32(bytes, 8).ok_or("missing N")?;
+    let o_off = ru32(bytes, 12).ok_or("missing orig offset")?;
+    let t_off = ru32(bytes, 16).ok_or("missing trans offset")?;
+    let hash_off = ru32(bytes, 20).unwrap_or(0);
+    let hash_size = ru32(bytes, 24).unwrap_or(0);
 
-impl std::error::Error for GnuGettextError {}
-
-pub struct GnuGettext {
-    pub name: String,
-    gettexts: BTreeMap<String, Gettext>,
-    events: BTreeMap<String, Event>,
-}
-
-impl GnuGettext {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            gettexts: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
-    }
-
-    pub fn add_gettext(&mut self, item: Gettext) -> Result<(), GnuGettextError> {
-        if item.name.trim().is_empty() {
-            return Err(GnuGettextError::EmptyGettextName);
-        }
-        let id = item.id.clone();
-        if self.gettexts.contains_key(&id) {
-            return Err(GnuGettextError::DuplicateGettext(id.clone()));
-        }
-        self.gettexts.insert(id, item);
-        Ok(())
-    }
-
-    pub fn gettext_count(&self) -> usize {
-        self.gettexts.len()
-    }
-
-    pub fn get_gettext(&self, id: &str) -> Option<&Gettext> {
-        self.gettexts.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), GnuGettextError> {
-        if event.subject.trim().is_empty() {
-            return Err(GnuGettextError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn gettexts(&self) -> impl Iterator<Item = &Gettext> {
-        self.gettexts.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.gettexts.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, GnuGettextError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(GnuGettextError::Io(e)),
+    let mut entries = Vec::new();
+    for i in 0..n as usize {
+        let ob = o_off as usize + i * 8;
+        let tb = t_off as usize + i * 8;
+        let (Some(olen), Some(olo), Some(tlen), Some(tlo)) = (
+            ru32(bytes, ob),
+            ru32(bytes, ob + 4),
+            ru32(bytes, tb),
+            ru32(bytes, tb + 4),
+        ) else {
+            break;
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || GnuGettextError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_gettext(Gettext {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
-            }
-        }
-        Ok(store)
+        let orig = mo_string(bytes, olo, olen).unwrap_or_default();
+        let trans = mo_string(bytes, tlo, tlen).unwrap_or_default();
+        entries.push((orig, trans));
     }
+    Ok(MoCatalog {
+        magic,
+        revision,
+        n_strings: n,
+        orig_table_off: o_off,
+        trans_table_off: t_off,
+        hash_size,
+        hash_off,
+        entries,
+    })
+}
+
+/// Parse from path.
+pub fn load(path: &str) -> Result<MoCatalog, String> {
+    let b = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+    parse(&b)
+}
+
+/// Lookup a msgid (exact match).
+pub fn lookup<'a>(cat: &'a MoCatalog, msgid: &str) -> Option<&'a str> {
+    cat.entries
+        .iter()
+        .find(|(k, _)| k == msgid)
+        .map(|(_, v)| v.as_str())
+}
+
+/// Plural-aware lookup: msgid + msgid_plural → select by n.
+/// MO stores plural msgstrs separated by \x04.
+pub fn lookup_plural(cat: &MoCatalog, msgid: &str, plural: &str, n: u64) -> Option<String> {
+    // Plural msgids are stored in the orig table as "singular\x00plural";
+    // msgstrs hold \x04-separated plural forms.
+    let plural_key = format!("{msgid}\u{0}{plural}");
+    let entry = cat
+        .entries
+        .iter()
+        .find(|(k, _)| k == msgid || *k == plural_key || k.starts_with(&format!("{msgid}\u{4}")));
+    let forms: Vec<&str> = entry
+        .map(|(_, v)| v.split('\u{4}').collect())
+        .unwrap_or_default();
+    if forms.is_empty() {
+        return None;
+    }
+    // English-style rule; real CLDR plural rules vary by locale
+    let idx = if forms.len() > 1 && n != 1 {
+        1.min(forms.len() - 1)
+    } else {
+        0
+    };
+    Some(forms[idx].to_string())
+}
+
+/// Catalog coverage stats.
+pub fn stats(cat: &MoCatalog) -> (usize, usize, usize) {
+    let total = cat.entries.len();
+    let translated = cat.entries.iter().filter(|(_, v)| !v.is_empty()).count();
+    let with_plural = cat
+        .entries
+        .iter()
+        .filter(|(_, v)| v.contains('\u{4}'))
+        .count();
+    (total, translated, with_plural)
+}
+
+/// Context-aware key: "ctx\x04msgid" entries.
+pub fn lookup_ctx<'a>(cat: &'a MoCatalog, ctx: &str, msgid: &str) -> Option<&'a str> {
+    let key = format!("{ctx}\u{4}{msgid}");
+    cat.entries
+        .iter()
+        .find(|(k, _)| k == &key)
+        .map(|(_, v)| v.as_str())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_gettext(id: &str, name: &str) -> Gettext {
-        Gettext {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    /// Build a minimal .mo image: 2 entries, no hash table.
+    fn make_mo() -> Vec<u8> {
+        // header: magic, rev, N=2, O=28, T=?, S=?, hash=0
+        // O table at 28: 2*(len,off) pairs → 16 bytes → T at 44
+        // strings after T table: T table 16 bytes → S at 60
+        let o1 = b"hello\0".to_vec();
+        let t1 = "bonjour\0".as_bytes().to_vec();
+        let o2 = b"world\0".to_vec();
+        let t2 = "monde\0".as_bytes().to_vec();
+        let s_start = 60usize;
+        let o1_off = s_start;
+        let o2_off = s_start + o1.len();
+        let t1_off = o2_off + o2.len();
+        let t2_off = t1_off + t1.len();
+        let mut b = Vec::new();
+        b.extend_from_slice(&0x950412deu32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes()); // revision
+        b.extend_from_slice(&2u32.to_le_bytes()); // N
+        b.extend_from_slice(&28u32.to_le_bytes()); // O off
+        b.extend_from_slice(&44u32.to_le_bytes()); // T off
+        b.extend_from_slice(&0u32.to_le_bytes()); // hash table offset (S)
+        b.extend_from_slice(&0u32.to_le_bytes()); // hash table size (H)
+                                                  // O table
+        b.extend_from_slice(&(o1.len() as u32).to_le_bytes());
+        b.extend_from_slice(&(o1_off as u32).to_le_bytes());
+        b.extend_from_slice(&(o2.len() as u32).to_le_bytes());
+        b.extend_from_slice(&(o2_off as u32).to_le_bytes());
+        // T table
+        b.extend_from_slice(&(t1.len() as u32).to_le_bytes());
+        b.extend_from_slice(&(t1_off as u32).to_le_bytes());
+        b.extend_from_slice(&(t2.len() as u32).to_le_bytes());
+        b.extend_from_slice(&(t2_off as u32).to_le_bytes());
+        // strings
+        b.extend_from_slice(&o1);
+        b.extend_from_slice(&o2);
+        b.extend_from_slice(&t1);
+        b.extend_from_slice(&t2);
+        b
     }
 
     #[test]
-    fn test_create() {
-        let m = GnuGettext::new("GnuGettext");
-        assert_eq!(m.name, "GnuGettext");
-        assert_eq!(m.gettext_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn parse_fixture() {
+        let mo = make_mo();
+        let c = parse(&mo).unwrap();
+        assert_eq!(c.n_strings, 2);
+        assert_eq!(lookup(&c, "hello"), Some("bonjour"));
+        assert_eq!(lookup(&c, "world"), Some("monde"));
+        assert_eq!(lookup(&c, "missing"), None);
     }
 
     #[test]
-    fn test_add_gettext() {
-        let mut m = GnuGettext::new("GnuGettext");
-        m.add_gettext(sample_gettext("a1", "Alpha")).unwrap();
-        assert_eq!(m.gettext_count(), 1);
-        assert!(m.get_gettext("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = GnuGettext::new("GnuGettext");
-        assert!(m.add_gettext(sample_gettext("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = GnuGettext::new("GnuGettext");
-        m.add_gettext(sample_gettext("x", "One")).unwrap();
-        assert!(m.add_gettext(sample_gettext("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = GnuGettext::new("GnuGettext");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn bad_magic() {
+        assert!(parse(&[0u8; 100]).is_err());
     }
 }
