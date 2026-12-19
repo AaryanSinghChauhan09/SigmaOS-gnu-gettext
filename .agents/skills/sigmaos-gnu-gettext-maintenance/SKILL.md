@@ -1,6 +1,6 @@
 ---
 name: sigmaos-gnu-gettext-maintenance
-description: Maintain SigmaOS-gnu-gettext (system): GNU gettext
+description: "Maintain SigmaOS-gnu-gettext (system): GNU gettext"
 ---
 
 # SigmaOS-gnu-gettext Maintenance & Parity Skill
