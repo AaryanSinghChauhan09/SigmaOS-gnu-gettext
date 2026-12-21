@@ -7,7 +7,7 @@ description = "GNU MO (machine object) catalog parser"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-gnu-gettext"]
 depends_on = []
 
 [maturity]
