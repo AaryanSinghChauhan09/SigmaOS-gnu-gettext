@@ -4,7 +4,7 @@ GNU gettext
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-gnu-gettext`
 - **Maturity:** Implemented
 - **Language:** rust
 
