@@ -1,6 +1,6 @@
 # SigmaOS-gnu-gettext
 
-- **Description:** SigmaOS-gnu-gettext — Localization component for SigmaOS.
+- **Description:** GNU MO (machine object) catalog parser
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~257 non-empty LOC
 - **Tests:** `tests/` present

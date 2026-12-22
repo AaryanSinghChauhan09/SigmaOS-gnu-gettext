@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** GNU gettext
+- **Description:** GNU MO (machine object) catalog parser
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-gnu-gettext` · Version `0.1.0` · Kind `localization` · Category `Localization`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
